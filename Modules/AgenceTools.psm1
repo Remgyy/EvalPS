@@ -15,11 +15,217 @@
 Set-StrictMode -Version Latest
 
 #region Journalisation
-# TODO : fonction d'écriture des logs (console + fichier dans Logs\)
+
+# Fichier de log de l'exécution en cours (défini par Initialize-AgenceLog)
+$script:AgenceLogFile = $null
+
+function Initialize-AgenceLog {
+    <#
+    .SYNOPSIS
+        Prépare le fichier de log de l'exécution.
+    .DESCRIPTION
+        Crée le dossier Logs\ s'il n'existe pas et choisit un fichier horodaté
+        (Agence_AAAAMMJJ_HHmmss.log). Write-AgenceLog écrira dedans ensuite.
+        Logs\ est ignoré par Git : c'est généré, pas du code.
+    .PARAMETER Directory
+        Dossier où ranger les logs.
+    .EXAMPLE
+        Initialize-AgenceLog -Directory "$PSScriptRoot\Logs"
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Directory
+    )
+
+    try {
+        if (-not (Test-Path -Path $Directory -PathType Container)) {
+            New-Item -Path $Directory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        }
+        $nomFichier = 'Agence_{0}.log' -f (Get-Date -Format 'yyyyMMdd_HHmmss')
+        $script:AgenceLogFile = Join-Path -Path $Directory -ChildPath $nomFichier
+    }
+    catch {
+        throw "Impossible de créer le dossier de logs '$Directory' : $($_.Exception.Message)"
+    }
+}
+
+function Write-AgenceLog {
+    <#
+    .SYNOPSIS
+        Affiche un message horodaté et le garde dans le fichier de log.
+    .DESCRIPTION
+        Le sujet demande de "journaliser l'information" (ex : un compte qui existe déjà)
+        et d'afficher des erreurs claires. Plutôt que des Write-Host partout, tout passe ici :
+        une couleur par niveau à l'écran + une ligne dans le fichier de log.
+        Si l'écriture du log rate, on prévient mais on ne bloque jamais le script.
+    .PARAMETER Message
+        Le texte à afficher.
+    .PARAMETER Level
+        INFO (par défaut), OK, AVERTISSEMENT ou ERREUR.
+    .EXAMPLE
+        Write-AgenceLog -Message "Utilisateur claurent créé" -Level OK
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Message,
+
+        [Parameter(Position = 1)]
+        [ValidateSet('INFO', 'OK', 'AVERTISSEMENT', 'ERREUR')]
+        [string]$Level = 'INFO'
+    )
+
+    $ligne = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+
+    $couleur = switch ($Level) {
+        'OK'            { 'Green' }
+        'AVERTISSEMENT' { 'Yellow' }
+        'ERREUR'        { 'Red' }
+        default         { 'Gray' }
+    }
+    Write-Host $ligne -ForegroundColor $couleur
+
+    if ($script:AgenceLogFile) {
+        try {
+            Add-Content -Path $script:AgenceLogFile -Value $ligne -Encoding UTF8 -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Impossible d'écrire dans le log : $($_.Exception.Message)"
+        }
+    }
+}
+
 #endregion
 
 #region Mission 1 - Validation de l'environnement et connexion
-# TODO : Import-AgenceConfig          -> lire et valider config.json
+
+function Import-AgenceConfig {
+    <#
+    .SYNOPSIS
+        Charge config.json, vérifie tout, et renvoie les valeurs pour la suite.
+    .DESCRIPTION
+        Initialise les valeurs ($config) que les autres fonctions prennent en paramètres.
+        Avant de les renvoyer, on vérifie :
+          - que le fichier existe, se lit, et que c'est du JSON valide (try/catch sur ConvertFrom-Json) ;
+          - que les 8 clés obligatoires (les champs de config.json) sont présentes ET non vides ;
+          - que DomainControllerIP est une vraie IPv4 et DiskWarningThresholdGB un entier > 0 ;
+          - que les 2 CSV existent et ne sont pas vides (leur contenu sera lu en missions 2 et 3) ;
+          - que le dossier des rapports existe, sinon on le crée.
+        Au moindre problème : throw avec un message clair (c'est Main.ps1 qui fera exit 1).
+        Les chemins relatifs (.\Data\...) sont calculés depuis le dossier de config.json,
+        comme ça le script marche peu importe d'où on le lance.
+    .PARAMETER Path
+        Chemin du fichier config.json.
+    .EXAMPLE
+        $config = Import-AgenceConfig -Path "$PSScriptRoot\config.json"
+        $config.DomainControllerIP   # -> 192.168.100.10
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path
+    )
+
+    # 1. Le fichier existe ?
+    if (-not (Test-Path -Path $Path -PathType Leaf)) {
+        throw "Fichier de configuration introuvable : '$Path'."
+    }
+    $cheminConfig = (Resolve-Path -Path $Path).ProviderPath
+    $dossierBase  = Split-Path -Path $cheminConfig -Parent
+
+    # 2. On le lit, puis 3. on vérifie que c'est du JSON valide
+    try {
+        $contenu = Get-Content -Path $cheminConfig -Raw -Encoding UTF8 -ErrorAction Stop
+    }
+    catch {
+        throw "Impossible de lire '$cheminConfig' : $($_.Exception.Message)"
+    }
+    try {
+        $json = $contenu | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "config.json n'est pas un JSON valide : $($_.Exception.Message)"
+    }
+
+    # 4. Les clés obligatoires : présentes et non vides
+    $clesObligatoires = 'DomainControllerIP', 'DomainName', 'DomainDN', 'CredentialFile',
+                        'CsvEmployes', 'CsvServeurs', 'ReportDirectory', 'DiskWarningThresholdGB'
+    foreach ($cle in $clesObligatoires) {
+        if ($json.PSObject.Properties.Name -notcontains $cle) {
+            throw "Clé obligatoire absente de config.json : '$cle'."
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$json.$cle)) {
+            throw "Clé obligatoire vide dans config.json : '$cle'."
+        }
+    }
+
+    # On vérifie aussi que les valeurs ont du sens (une IP qui n'en est pas une = plantage plus loin)
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse([string]$json.DomainControllerIP, [ref]$ip)) {
+        throw "DomainControllerIP n'est pas une adresse IP valide : '$($json.DomainControllerIP)'."
+    }
+    $seuil = 0
+    if (-not [int]::TryParse([string]$json.DiskWarningThresholdGB, [ref]$seuil) -or $seuil -le 0) {
+        throw "DiskWarningThresholdGB doit être un entier supérieur à 0 (valeur : '$($json.DiskWarningThresholdGB)')."
+    }
+
+    # Petit outil : transforme un chemin relatif (.\Data\x.csv) en chemin complet depuis le dossier de config.json
+    $versCheminComplet = {
+        param([string]$chemin)
+        if ([System.IO.Path]::IsPathRooted($chemin)) { return $chemin }
+        return [System.IO.Path]::GetFullPath((Join-Path -Path $dossierBase -ChildPath $chemin))
+    }
+
+    # 5. Les 2 CSV existent et ne sont pas vides
+    $cheminsCsv = @{}
+    foreach ($cle in 'CsvEmployes', 'CsvServeurs') {
+        $cheminCsv = & $versCheminComplet ([string]$json.$cle)
+        if (-not (Test-Path -Path $cheminCsv -PathType Leaf)) {
+            throw "Fichier CSV introuvable ($cle) : '$cheminCsv'."
+        }
+        try {
+            $lignes = @(Import-Csv -Path $cheminCsv -ErrorAction Stop)
+        }
+        catch {
+            throw "Impossible de lire le CSV '$cheminCsv' : $($_.Exception.Message)"
+        }
+        if ($lignes.Count -eq 0) {
+            throw "Le fichier CSV '$cheminCsv' ($cle) est vide."
+        }
+        $cheminsCsv[$cle] = $cheminCsv
+    }
+
+    # 6. Le dossier des rapports : on le crée s'il n'existe pas
+    $dossierRapports = & $versCheminComplet ([string]$json.ReportDirectory)
+    if (-not (Test-Path -Path $dossierRapports -PathType Container)) {
+        try {
+            New-Item -Path $dossierRapports -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            Write-AgenceLog "Dossier des rapports créé : $dossierRapports"
+        }
+        catch {
+            throw "Impossible de créer le dossier des rapports '$dossierRapports' : $($_.Exception.Message)"
+        }
+    }
+
+    Write-AgenceLog "Configuration chargée et validée : $cheminConfig" -Level OK
+
+    # On renvoie un objet propre, avec des chemins complets, pour les autres fonctions
+    return [pscustomobject]@{
+        DomainControllerIP     = [string]$json.DomainControllerIP
+        DomainName             = [string]$json.DomainName
+        DomainDN               = [string]$json.DomainDN
+        CredentialFile         = & $versCheminComplet ([string]$json.CredentialFile)
+        CsvEmployes            = $cheminsCsv['CsvEmployes']
+        CsvServeurs            = $cheminsCsv['CsvServeurs']
+        ReportDirectory        = $dossierRapports
+        DiskWarningThresholdGB = $seuil
+    }
+}
+
 # TODO : Get-AgenceCredential         -> Import-Clixml ou Get-Credential (+ sauvegarde)
 # TODO : Connect-AgenceInfrastructure -> Get-ADDomain + New-CimSession vers DC01
 #endregion
@@ -34,4 +240,5 @@ Set-StrictMode -Version Latest
 # TODO : export du rapport Audit_Agence_AAAAMMJJ_HHmm (.csv / .html) dans Reports\
 #endregion
 
-# Export-ModuleMember -Function ... (à compléter au fur et à mesure)
+# Fonctions visibles depuis Main.ps1 (liste complétée au fur et à mesure)
+Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig
