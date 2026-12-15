@@ -1,0 +1,4 @@
+Nom,IP
+dc01,192.168.100.10
+srv-agence-app,192.168.100.20
+srv-agence-data,192.168.100.21

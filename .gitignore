@@ -1,0 +1,30 @@
+# =====================================================================
+# .gitignore - Outil d'automatisation PowerShell de l'agence
+# Objectif : ne JAMAIS versionner de secrets ni de fichiers générés.
+# =====================================================================
+
+# --- Fichiers de credentials (Export-Clixml) et tout XML ---------------
+*.xml
+*.clixml
+*.cred
+*Creds*
+*credential*
+
+# --- Fichiers générés par l'outil --------------------------------------
+Logs/
+Reports/
+*.log
+*.html
+*.htm
+
+# --- CSV de sortie (les CSV d'entrée de Data/ restent versionnés) ------
+*.csv
+!Data/employes.csv
+!Data/serveurs.csv
+
+# --- Divers système / éditeurs -----------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+*.tmp
