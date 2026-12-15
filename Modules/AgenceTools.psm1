@@ -316,7 +316,77 @@ function Get-AgenceCredential {
     return $credential
 }
 
-# TODO : Connect-AgenceInfrastructure
+function Connect-AgenceInfrastructure {
+    <#
+    .SYNOPSIS
+        Vérifie qu'on peut parler à DC01 (AD + WinRM) et ouvre la CimSession.
+    .DESCRIPTION
+        On fait un try Get-ADDomain -Server <IP de DC01> -Credential $cred : si ça répond,
+        l'AD est joignable ET les identifiants sont bons.
+        Puis on ouvre une CimSession (connexion WinRM) vers DC01 : c'est elle que la
+        mission 2 réutilise pour créer les enregistrements DNS.
+        Si un des deux tests rate, on remonte l'erreur exacte ($_.Exception.Message) avec throw.
+        Pas d'exit ici (ça fermerait la console) : c'est Main.ps1 qui attrape et fait exit 1.
+        La CimSession renvoyée doit être fermée par Main.ps1 dans son bloc Finally.
+    .PARAMETER Server
+        Adresse IP du contrôleur de domaine (config.json : DomainControllerIP).
+        On prend l'IP et pas "DC01" : le PC hors domaine ne sait pas forcément résoudre ce nom.
+    .PARAMETER Credential
+        Identifiants admin renvoyés par Get-AgenceCredential.
+    .EXAMPLE
+        $cim = Connect-AgenceInfrastructure -Server $config.DomainControllerIP -Credential $cred
+    #>
+    [CmdletBinding()]
+    [OutputType([Microsoft.Management.Infrastructure.CimSession])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential
+    )
+
+    # 1. Les modules RSAT sont là ?
+    foreach ($module in 'ActiveDirectory', 'DnsServer') {
+        if (-not (Get-Module -ListAvailable -Name $module)) {
+            # Cas d'erreur : RSAT pas installé sur le poste (Paramètres > Fonctionnalités facultatives)
+            throw "Module '$module' introuvable : installe les outils RSAT correspondants."
+        }
+    }
+    try {
+        # Sur un PC hors domaine, le module AD essaie de monter un lecteur AD: et râle : on lui dit de ne pas le faire
+        $env:ADPS_LoadDefaultDrive = 0
+        Import-Module -Name ActiveDirectory -ErrorAction Stop -WarningAction SilentlyContinue
+        Import-Module -Name DnsServer -ErrorAction Stop
+    }
+    catch {
+        throw "Chargement des modules RSAT impossible : $($_.Exception.Message)"
+    }
+
+    # 2. Test Active Directory
+    try {
+        $domaine = Get-ADDomain -Server $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog "Accès AD OK : domaine $($domaine.DNSRoot) ($($domaine.NetBIOSName)) via $Server." -Level OK
+    }
+    catch {
+        # Cas d'erreur : DC01 éteint, mauvaise IP, port 9389 (AD Web Services) bloqué,
+        # ou mauvais login / mot de passe
+        throw "Accès Active Directory impossible sur $Server : $($_.Exception.Message)"
+    }
+
+    # 3. Ouverture de la CimSession (WinRM, port 5985)
+    try {
+        $cimSession = New-CimSession -ComputerName $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog "CimSession ouverte vers $Server." -Level OK
+        return $cimSession
+    }
+    catch {
+        # Cas d'erreur : WinRM pas activé sur DC01, port 5985 bloqué par le pare-feu,
+        # ou IP absente des TrustedHosts du poste (obligatoire hors domaine)
+        throw "Ouverture de la CimSession vers $Server impossible : $($_.Exception.Message)"
+    }
+}
 #endregion
 
 #region Mission 2 - Provisionnement AD et DNS
@@ -330,4 +400,5 @@ function Get-AgenceCredential {
 #endregion
 
 # Fonctions visibles depuis Main.ps1 (liste complétée au fur et à mesure)
-Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential
+Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential,
+                              Connect-AgenceInfrastructure
