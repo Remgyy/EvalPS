@@ -240,8 +240,83 @@ function Import-AgenceConfig {
     }
 }
 
-# TODO : Get-AgenceCredential         -> Import-Clixml ou Get-Credential (+ sauvegarde)
-# TODO : Connect-AgenceInfrastructure -> Get-ADDomain + New-CimSession vers DC01
+function Get-AgenceCredential {
+    <#
+    .SYNOPSIS
+        Récupère les identifiants admin du domaine, sans jamais de mot de passe en clair.
+    .DESCRIPTION
+        Si le fichier CredentialFile existe : Import-Clixml dessus.
+        Sinon : Get-Credential, puis on propose de l'écrire (Export-Clixml) pour le garder.
+        Dans les deux cas, on renvoie un objet PSCredential, que les autres fonctions
+        prennent en paramètre (-Credential $cred).
+
+        Le XML créé par Export-Clixml est chiffré par Windows (DPAPI) : seul TON compte,
+        sur TON PC, peut le relire. Il est rangé hors du dépôt (C:\Temp) et .gitignore
+        exclut *.xml en plus : il ne peut pas finir dans Git.
+    .PARAMETER CredentialFile
+        Chemin du fichier XML d'identifiants (config.json : CredentialFile).
+    .PARAMETER UserName
+        Compte proposé par défaut dans la fenêtre de saisie.
+    .EXAMPLE
+        $cred = Get-AgenceCredential -CredentialFile $config.CredentialFile
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Management.Automation.PSCredential])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$CredentialFile,
+
+        [Parameter()]
+        [ValidateNotNullOrEmpty()]
+        [string]$UserName = 'LAB\Administrateur'
+    )
+
+    # 1. Le fichier existe : on le relit
+    if (Test-Path -Path $CredentialFile -PathType Leaf) {
+        try {
+            $credential = Import-Clixml -Path $CredentialFile -ErrorAction Stop
+            if ($credential -isnot [System.Management.Automation.PSCredential]) {
+                throw "le fichier ne contient pas des identifiants."
+            }
+            Write-AgenceLog "Identifiants chargés depuis '$CredentialFile' (compte $($credential.UserName))." -Level OK
+            return $credential
+        }
+        catch {
+            # Cas d'erreur : XML créé sur un autre PC ou par un autre compte Windows (DPAPI refuse),
+            # ou fichier abîmé -> pas bloquant, on redemande les identifiants
+            Write-AgenceLog "Fichier d'identifiants inutilisable ($($_.Exception.Message)) : nouvelle saisie." -Level AVERTISSEMENT
+        }
+    }
+
+    # 2. Pas de fichier (ou inutilisable) : on demande
+    $credential = Get-Credential -UserName $UserName -Message 'Identifiants administrateur du domaine lab.local'
+    if ($null -eq $credential) {
+        # Cas d'erreur : l'utilisateur a cliqué sur Annuler
+        throw "Saisie des identifiants annulée."
+    }
+
+    # 3. On propose de les garder pour la prochaine fois
+    $reponse = Read-Host "Sauvegarder ces identifiants (chiffrés) dans '$CredentialFile' ? (O/N)"
+    if ($reponse -match '^(o|oui)$') {
+        try {
+            $dossier = Split-Path -Path $CredentialFile -Parent
+            if ($dossier -and -not (Test-Path -Path $dossier -PathType Container)) {
+                New-Item -Path $dossier -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            }
+            $credential | Export-Clixml -Path $CredentialFile -Force -ErrorAction Stop
+            Write-AgenceLog "Identifiants sauvegardés (chiffrés) dans '$CredentialFile'." -Level OK
+        }
+        catch {
+            # Cas d'erreur : pas le droit d'écrire dans le dossier -> pas grave, on continue sans sauvegarde
+            Write-AgenceLog "Sauvegarde des identifiants impossible : $($_.Exception.Message)" -Level AVERTISSEMENT
+        }
+    }
+
+    return $credential
+}
+
+# TODO : Connect-AgenceInfrastructure
 #endregion
 
 #region Mission 2 - Provisionnement AD et DNS
@@ -255,4 +330,4 @@ function Import-AgenceConfig {
 #endregion
 
 # Fonctions visibles depuis Main.ps1 (liste complétée au fur et à mesure)
-Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig
+Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential
