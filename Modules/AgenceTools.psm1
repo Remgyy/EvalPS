@@ -131,6 +131,7 @@ function Import-AgenceConfig {
     )
 
     # 1. Le fichier existe ?
+    # Cas d'erreur : mauvais chemin, fichier renommé ou supprimé (ex : -Path .\confg.json)
     if (-not (Test-Path -Path $Path -PathType Leaf)) {
         throw "Fichier de configuration introuvable : '$Path'."
     }
@@ -142,12 +143,15 @@ function Import-AgenceConfig {
         $contenu = Get-Content -Path $cheminConfig -Raw -Encoding UTF8 -ErrorAction Stop
     }
     catch {
+        # Cas d'erreur : fichier verrouillé par un autre programme ou droits insuffisants
         throw "Impossible de lire '$cheminConfig' : $($_.Exception.Message)"
     }
     try {
         $json = $contenu | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
+        # Cas d'erreur : virgule oubliée entre deux lignes, guillemet manquant, accolade pas fermée,
+        # ou backslash simple dans un chemin ("C:\Temp" au lieu de "C:\\Temp")
         throw "config.json n'est pas un JSON valide : $($_.Exception.Message)"
     }
 
@@ -155,19 +159,25 @@ function Import-AgenceConfig {
     $clesObligatoires = 'DomainControllerIP', 'DomainName', 'DomainDN', 'CredentialFile',
                         'CsvEmployes', 'CsvServeurs', 'ReportDirectory', 'DiskWarningThresholdGB'
     foreach ($cle in $clesObligatoires) {
+        # Cas d'erreur : clé supprimée ou mal orthographiée (ex : "DomainControlerIP" avec un seul l)
         if ($json.PSObject.Properties.Name -notcontains $cle) {
             throw "Clé obligatoire absente de config.json : '$cle'."
         }
+        # Cas d'erreur : clé présente mais vide (ex : "DomainName": "" ou "DomainName": "   ")
         if ([string]::IsNullOrWhiteSpace([string]$json.$cle)) {
             throw "Clé obligatoire vide dans config.json : '$cle'."
         }
     }
 
     # On vérifie aussi que les valeurs ont du sens (une IP qui n'en est pas une = plantage plus loin)
+    # Cas d'erreur : faute de frappe dans l'IP (ex : "192.168.100" ou "192.168.100.300")
+    # (le -match impose 4 nombres séparés par des points : TryParse seul accepterait "192.168.100")
     $ip = $null
-    if (-not [System.Net.IPAddress]::TryParse([string]$json.DomainControllerIP, [ref]$ip)) {
+    if ([string]$json.DomainControllerIP -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
+        -not [System.Net.IPAddress]::TryParse([string]$json.DomainControllerIP, [ref]$ip)) {
         throw "DomainControllerIP n'est pas une adresse IP valide : '$($json.DomainControllerIP)'."
     }
+    # Cas d'erreur : seuil pas numérique (ex : "15Go"), à 0 ou négatif
     $seuil = 0
     if (-not [int]::TryParse([string]$json.DiskWarningThresholdGB, [ref]$seuil) -or $seuil -le 0) {
         throw "DiskWarningThresholdGB doit être un entier supérieur à 0 (valeur : '$($json.DiskWarningThresholdGB)')."
@@ -184,6 +194,7 @@ function Import-AgenceConfig {
     $cheminsCsv = @{}
     foreach ($cle in 'CsvEmployes', 'CsvServeurs') {
         $cheminCsv = & $versCheminComplet ([string]$json.$cle)
+        # Cas d'erreur : CSV déplacé, renommé, ou chemin faux dans config.json (ex : .\Datas\employes.csv)
         if (-not (Test-Path -Path $cheminCsv -PathType Leaf)) {
             throw "Fichier CSV introuvable ($cle) : '$cheminCsv'."
         }
@@ -191,8 +202,10 @@ function Import-AgenceConfig {
             $lignes = @(Import-Csv -Path $cheminCsv -ErrorAction Stop)
         }
         catch {
+            # Cas d'erreur : CSV ouvert et verrouillé par Excel, ou droits insuffisants
             throw "Impossible de lire le CSV '$cheminCsv' : $($_.Exception.Message)"
         }
+        # Cas d'erreur : fichier vide, ou seulement la ligne d'en-têtes (Prenom,Nom,...) sans données
         if ($lignes.Count -eq 0) {
             throw "Le fichier CSV '$cheminCsv' ($cle) est vide."
         }
@@ -207,6 +220,7 @@ function Import-AgenceConfig {
             Write-AgenceLog "Dossier des rapports créé : $dossierRapports"
         }
         catch {
+            # Cas d'erreur : chemin impossible (ex : lecteur Z:\ qui n'existe pas) ou pas les droits d'écriture
             throw "Impossible de créer le dossier des rapports '$dossierRapports' : $($_.Exception.Message)"
         }
     }
