@@ -90,7 +90,8 @@ function Write-AgenceLog {
 
     if ($script:AgenceLogFile) {
         try {
-            Add-Content -Path $script:AgenceLogFile -Value $ligne -Encoding UTF8 -ErrorAction Stop
+            # -WhatIf:$false : le log s'écrit même quand on simule (sinon Add-Content simule aussi)
+            Add-Content -Path $script:AgenceLogFile -Value $ligne -Encoding UTF8 -ErrorAction Stop -WhatIf:$false
         }
         catch {
             Write-Warning "Impossible d'écrire dans le log : $($_.Exception.Message)"
@@ -390,7 +391,291 @@ function Connect-AgenceInfrastructure {
 #endregion
 
 #region Mission 2 - Provisionnement AD et DNS
-# TODO : New-AgenceUsers       -> OU par département + comptes (SupportsShouldProcess / -WhatIf)
+
+function ConvertTo-AgenceLogin {
+    <#
+    .SYNOPSIS
+        Fabrique le login "pnom" : Camille Laurent -> claurent.
+    .DESCRIPTION
+        1re lettre du prénom + nom, le tout en minuscules.
+        On enlève aussi les accents, espaces et tirets (Élodie Le-Gall -> elegall),
+        et on coupe à 20 caractères : c'est la limite de l'AD pour un SamAccountName.
+    .PARAMETER Prenom
+        Prénom de l'employé.
+    .PARAMETER Nom
+        Nom de l'employé.
+    .EXAMPLE
+        ConvertTo-AgenceLogin -Prenom 'Camille' -Nom 'Laurent'   # -> claurent
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Prenom,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Nom
+    )
+
+    # FormD sépare la lettre de son accent (é -> e + ´), ensuite on ne garde que a-z et 0-9
+    $nettoyer = {
+        param([string]$texte)
+        $texte.Normalize([System.Text.NormalizationForm]::FormD).ToLowerInvariant() -replace '[^a-z0-9]', ''
+    }
+    $p = & $nettoyer $Prenom
+    $n = & $nettoyer $Nom
+
+    # Cas d'erreur : prénom ou nom sans aucune lettre utilisable (ex : "-" ou "???")
+    if (-not $p -or -not $n) {
+        throw "Impossible de fabriquer un login avec '$Prenom' '$Nom'."
+    }
+
+    $login = $p.Substring(0, 1) + $n
+    return $login.Substring(0, [Math]::Min(20, $login.Length))
+}
+
+function New-AgencePassword {
+    <#
+    .SYNOPSIS
+        Génère un mot de passe temporaire complexe, au hasard.
+    .DESCRIPTION
+        Le sujet interdit tout mot de passe en clair dans le dépôt : on n'en écrit donc aucun,
+        on en tire un différent pour chaque compte.
+        Il contient toujours au moins une majuscule, une minuscule, un chiffre et un symbole,
+        pour respecter la règle de complexité de l'AD.
+        Le tirage passe par le générateur cryptographique de Windows : Get-Random n'est pas
+        fait pour des secrets en PowerShell 5.1.
+    .PARAMETER Length
+        Longueur du mot de passe (12 à 64, 14 par défaut).
+    .EXAMPLE
+        New-AgencePassword -Length 16
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter()]
+        [ValidateRange(12, 64)]
+        [int]$Length = 14
+    )
+
+    # Sans les caractères qui se confondent à la lecture (O/0, I/l/1)
+    $familles = 'ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!@#%*+-=?'
+    $tous     = -join $familles
+
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        # Petit outil : un nombre au hasard entre 0 et $max - 1
+        $tirer = {
+            param([int]$max)
+            $octets = New-Object byte[] 4
+            $rng.GetBytes($octets)
+            [int]([BitConverter]::ToUInt32($octets, 0) % $max)
+        }
+
+        # 1 caractère de chaque famille, puis on complète avec n'importe lesquels
+        $caracteres = New-Object System.Collections.Generic.List[char]
+        foreach ($famille in $familles) { $caracteres.Add($famille[(& $tirer $famille.Length)]) }
+        while ($caracteres.Count -lt $Length) { $caracteres.Add($tous[(& $tirer $tous.Length)]) }
+
+        # On mélange, sinon le mot de passe commencerait toujours par majuscule, minuscule, chiffre, symbole
+        $resultat = ''
+        while ($caracteres.Count -gt 0) {
+            $i = & $tirer $caracteres.Count
+            $resultat += $caracteres[$i]
+            $caracteres.RemoveAt($i)
+        }
+        return $resultat
+    }
+    finally {
+        $rng.Dispose()
+    }
+}
+
+function New-AgenceUsers {
+    <#
+    .SYNOPSIS
+        Crée les OU des départements et les comptes AD des employés.
+    .DESCRIPTION
+        1. On lit employes.csv et on vérifie les colonnes (Prenom, Nom, Departement, Titre).
+        2. Les OU d'abord : un compte a besoin de son OU pour être créé au bon endroit.
+        3. Puis les comptes : login pnom en minuscules (Camille Laurent -> claurent),
+           mot de passe temporaire au hasard, à changer à la première connexion.
+
+        Idempotence : avant chaque création on check. Si l'OU ou le compte existe déjà,
+        on le note dans le log et on passe au suivant, sans rien supprimer ni modifier.
+        On peut donc relancer le script autant de fois qu'on veut.
+
+        Une erreur sur un employé n'arrête pas les autres.
+        Avec -WhatIf, on affiche ce qui serait créé sans rien créer.
+
+        Les mots de passe temporaires sont renvoyés dans le résultat pour que l'admin
+        les transmette, mais ne sont jamais écrits dans le log ni dans un fichier.
+    .PARAMETER CsvPath
+        Chemin de employes.csv (config.json : CsvEmployes).
+    .PARAMETER Server
+        Adresse IP du contrôleur de domaine (config.json : DomainControllerIP).
+    .PARAMETER Credential
+        Identifiants admin renvoyés par Get-AgenceCredential.
+    .PARAMETER DomainName
+        Nom du domaine, pour l'identifiant complet claurent@lab.local (config.json : DomainName).
+    .PARAMETER DomainDN
+        Racine de l'annuaire où créer les OU (config.json : DomainDN).
+    .EXAMPLE
+        New-AgenceUsers -CsvPath $config.CsvEmployes -Server $config.DomainControllerIP -Credential $cred `
+                        -DomainName $config.DomainName -DomainDN $config.DomainDN -WhatIf
+
+        Simulation : montre les OU et les comptes qui seraient créés.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([pscustomobject])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [ValidatePattern('^DC=')]
+        [string]$DomainDN
+    )
+
+    # 1. Lire le CSV et vérifier les colonnes
+    try {
+        $employes = @(Import-Csv -Path $CsvPath -Encoding UTF8 -ErrorAction Stop)
+    }
+    catch {
+        throw "Impossible de lire '$CsvPath' : $($_.Exception.Message)"
+    }
+    if ($employes.Count -eq 0) {
+        throw "Le fichier '$CsvPath' ne contient aucun employé."
+    }
+    foreach ($colonne in 'Prenom', 'Nom', 'Departement', 'Titre') {
+        # Cas d'erreur : colonne renommée ou oubliée, ou CSV enregistré par Excel avec des ";"
+        if ($employes[0].PSObject.Properties.Name -notcontains $colonne) {
+            throw "Colonne '$colonne' absente de '$CsvPath' (attendu : Prenom,Nom,Departement,Titre)."
+        }
+    }
+
+    # Paramètres communs à toutes les commandes AD, pour ne pas les répéter à chaque ligne
+    $ad = @{ Server = $Server; Credential = $Credential; ErrorAction = 'Stop' }
+
+    # 2. Les OU d'abord, une par département
+    $cheminsOU = @{}
+    $departements = $employes | ForEach-Object { ([string]$_.Departement).Trim() } | Where-Object { $_ } | Sort-Object -Unique
+    foreach ($departement in $departements) {
+        try {
+            # Dans un filtre AD, une apostrophe se double (ex : Bureau d''etudes)
+            $nomFiltre = $departement -replace "'", "''"
+            $ou = Get-ADOrganizationalUnit -Filter "Name -eq '$nomFiltre'" -SearchBase $DomainDN -SearchScope OneLevel @ad
+
+            if ($ou) {
+                Write-AgenceLog "OU '$departement' déjà présente, on passe."
+                $cheminsOU[$departement] = $ou.DistinguishedName
+            }
+            elseif ($PSCmdlet.ShouldProcess("OU=$departement,$DomainDN", "Créer l'OU")) {
+                $ou = New-ADOrganizationalUnit -Name $departement -Path $DomainDN -PassThru @ad
+                Write-AgenceLog "OU '$departement' créée." -Level OK
+                $cheminsOU[$departement] = $ou.DistinguishedName
+            }
+            else {
+                # En simulation l'OU n'existe pas : on note où elle serait, pour simuler aussi les comptes
+                $cheminsOU[$departement] = "OU=$departement,$DomainDN"
+            }
+        }
+        catch {
+            # Cas d'erreur : DC01 injoignable en cours de route, ou compte sans droit de créer une OU
+            Write-AgenceLog "OU '$departement' : $($_.Exception.Message)" -Level ERREUR
+        }
+    }
+
+    # 3. Les comptes
+    foreach ($employe in $employes) {
+        $prenom      = ([string]$employe.Prenom).Trim()
+        $nom         = ([string]$employe.Nom).Trim()
+        $departement = ([string]$employe.Departement).Trim()
+        $titre       = ([string]$employe.Titre).Trim()
+
+        # Cas d'erreur : une case vide dans le CSV
+        if (-not $prenom -or -not $nom -or -not $departement -or -not $titre) {
+            Write-AgenceLog "Ligne incomplète dans le CSV ('$prenom' '$nom'), ignorée." -Level AVERTISSEMENT
+            continue
+        }
+        # Cas d'erreur : l'OU n'a pas pu être créée juste au-dessus
+        if (-not $cheminsOU.ContainsKey($departement)) {
+            Write-AgenceLog "$prenom $nom : pas d'OU '$departement', compte non créé." -Level ERREUR
+            continue
+        }
+
+        $motDePasse = $null
+        $login      = $null
+        try {
+            $login    = ConvertTo-AgenceLogin -Prenom $prenom -Nom $nom
+            $existant = Get-ADUser -Filter "SamAccountName -eq '$login'" @ad
+
+            if ($existant) {
+                if ($existant.GivenName -eq $prenom -and $existant.Surname -eq $nom) {
+                    Write-AgenceLog "Compte '$login' déjà présent, on passe."
+                    $statut = 'Déjà présent'
+                }
+                else {
+                    # Cas d'erreur : homonyme de login (Camille et Chloé Laurent -> claurent) : à régler à la main
+                    Write-AgenceLog "Login '$login' déjà pris par $($existant.Name) : $prenom $nom non créé." -Level AVERTISSEMENT
+                    $statut = 'Login déjà pris'
+                }
+            }
+            elseif ($PSCmdlet.ShouldProcess("$login ($prenom $nom) dans $($cheminsOU[$departement])", 'Créer le compte')) {
+                $motDePasse = New-AgencePassword
+                $compte = @{
+                    Name                  = "$prenom $nom"
+                    DisplayName           = "$prenom $nom"
+                    GivenName             = $prenom
+                    Surname               = $nom
+                    SamAccountName        = $login
+                    UserPrincipalName     = "$login@$DomainName"
+                    Department            = $departement
+                    Title                 = $titre
+                    Path                  = $cheminsOU[$departement]
+                    AccountPassword       = ConvertTo-SecureString -String $motDePasse -AsPlainText -Force
+                    ChangePasswordAtLogon = $true
+                    Enabled               = $true
+                }
+                New-ADUser @compte @ad
+                Write-AgenceLog "Compte '$login' créé ($prenom $nom, $departement)." -Level OK
+                $statut = 'Créé'
+            }
+            else {
+                $statut = 'Simulé'
+            }
+        }
+        catch {
+            # Cas d'erreur : mot de passe refusé par la stratégie du domaine, droits insuffisants, DC01 injoignable
+            Write-AgenceLog "$prenom $nom : $($_.Exception.Message)" -Level ERREUR
+            $motDePasse = $null
+            $statut     = 'Erreur'
+        }
+
+        [pscustomobject]@{
+            Login                = $login
+            Nom                  = "$prenom $nom"
+            Departement          = $departement
+            Statut               = $statut
+            MotDePasseTemporaire = $motDePasse
+        }
+    }
+}
+
 # TODO : Add-AgenceDnsRecords  -> enregistrements A dans la zone lab.local via la CimSession
 #endregion
 
@@ -401,4 +686,4 @@ function Connect-AgenceInfrastructure {
 
 # Fonctions visibles depuis Main.ps1 (liste complétée au fur et à mesure)
 Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential,
-                              Connect-AgenceInfrastructure
+                              Connect-AgenceInfrastructure, New-AgenceUsers
