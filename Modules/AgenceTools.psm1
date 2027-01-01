@@ -444,7 +444,11 @@ function Connect-AgenceInfrastructure {
     catch {
         # Cas d'erreur : DC01 éteint, mauvaise IP, port 9389 (AD Web Services) bloqué,
         # ou mauvais login / mot de passe
-        throw "Accès Active Directory impossible sur $Server : $($_.Exception.Message)"
+        $message = "Accès Active Directory impossible sur $Server : $($_.Exception.Message)"
+        if (-not (Test-Connection -ComputerName $Server -Count 1 -Quiet)) {
+            $message += " $Server ne répond pas au ping : le serveur est-il allumé ?"
+        }
+        throw $message
     }
 
     # 3. Ouverture de la CimSession (WinRM, port 5985)
@@ -668,11 +672,13 @@ function New-AgenceUsers {
         # Cas d'erreur : une case vide dans le CSV
         if (-not $prenom -or -not $nom -or -not $departement -or -not $titre) {
             Write-AgenceLog "Ligne incomplète dans le CSV ('$prenom' '$nom'), ignorée." -Level AVERTISSEMENT
+            [pscustomobject]@{ Login = $null; Nom = "$prenom $nom".Trim(); Departement = $departement; Statut = 'Ligne ignorée'; MotDePasseTemporaire = $null }
             continue
         }
         # Cas d'erreur : l'OU n'a pas pu être créée juste au-dessus
         if (-not $cheminsOU.ContainsKey($departement)) {
             Write-AgenceLog "$prenom $nom : pas d'OU '$departement', compte non créé." -Level ERREUR
+            [pscustomobject]@{ Login = $null; Nom = "$prenom $nom"; Departement = $departement; Statut = 'Erreur'; MotDePasseTemporaire = $null }
             continue
         }
 
@@ -800,11 +806,13 @@ function Add-AgenceDnsRecords {
         # Cas d'erreur : nom vide ou avec des caractères interdits (ex : "srv agence app" avec des espaces)
         if ($nom -notmatch '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$') {
             Write-AgenceLog "Nom de serveur invalide dans le CSV : '$nom', ligne ignorée." -Level AVERTISSEMENT
+            [pscustomobject]@{ Nom = $nom; IP = $ip; Statut = 'Ligne ignorée' }
             continue
         }
         # Cas d'erreur : IP vide ou mal tapée (ex : "192.168.100" ou "192.168.100.300")
         if (-not (Test-AgenceIPv4 -Adresse $ip)) {
             Write-AgenceLog "IP invalide pour '$nom' dans le CSV : '$ip', ligne ignorée." -Level AVERTISSEMENT
+            [pscustomobject]@{ Nom = $nom; IP = $ip; Statut = 'Ligne ignorée' }
             continue
         }
 
