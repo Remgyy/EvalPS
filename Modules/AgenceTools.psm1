@@ -982,6 +982,9 @@ function Invoke-AgenceAudit {
           - ALERTE      : il répond, mais il y a un souci (expliqué dans la colonne Detail) ;
           - INJOIGNABLE : ni ping, ni port ouvert.
 
+        Un port RDP fermé est juste noté dans sa colonne, sans passer en ALERTE : Windows Server
+        ne l'active pas par défaut.
+
         L'audit ne modifie rien sur les serveurs.
     .PARAMETER CsvPath
         Chemin de serveurs.csv (config.json : CsvServeurs).
@@ -1076,7 +1079,8 @@ function Invoke-AgenceAudit {
                 $systeme = Get-AgenceSystemInfo -ComputerName $ip -Credential $Credential
                 if ($systeme.EspaceLibreGo -lt $DiskWarningThresholdGB) {
                     $statutDisque = 'ALERTE'
-                    $problemes += "C: n'a plus que $($systeme.EspaceLibreGo) Go libres (seuil : $DiskWarningThresholdGB Go)"
+                    # -f garde la virgule française (45,23), comme dans la colonne EspaceLibreGo
+                    $problemes += "C: n'a plus que {0} Go libres (seuil : {1} Go)" -f $systeme.EspaceLibreGo, $DiskWarningThresholdGB
                 }
                 else {
                     $statutDisque = 'OK'
