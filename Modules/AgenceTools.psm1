@@ -677,7 +677,152 @@ function New-AgenceUsers {
     }
 }
 
-# TODO : Add-AgenceDnsRecords  -> enregistrements A dans la zone lab.local via la CimSession
+function Add-AgenceDnsRecords {
+    <#
+    .SYNOPSIS
+        Crée les enregistrements DNS (A) des serveurs de l'agence sur DC01.
+    .DESCRIPTION
+        Un enregistrement A, c'est un lien nom -> IP (srv-agence-app -> 192.168.100.20).
+        Pour chaque ligne de serveurs.csv, on regarde d'abord ce que le DNS connaît déjà :
+          - nom inconnu : on crée l'enregistrement ;
+          - nom connu avec la bonne IP : le lien est déjà fait, on skip (c'est le cas de dc01) ;
+          - nom connu avec une AUTRE IP : on prévient et on demande si on veut corriger.
+            Sans un "oui" explicite, on ne touche à rien.
+
+        On peut donc relancer le script sans créer de doublon.
+        Tout passe par la CimSession ouverte en mission 1 : pas de nouvelle connexion.
+        Avec -WhatIf, on affiche ce qui serait fait, sans rien créer ni poser de question.
+
+        Pas besoin que les serveurs existent déjà : on prépare juste leurs noms.
+    .PARAMETER CsvPath
+        Chemin de serveurs.csv (config.json : CsvServeurs).
+    .PARAMETER CimSession
+        Session vers DC01 renvoyée par Connect-AgenceInfrastructure.
+    .PARAMETER ZoneName
+        Zone DNS où créer les enregistrements (config.json : DomainName).
+    .EXAMPLE
+        Add-AgenceDnsRecords -CsvPath $config.CsvServeurs -CimSession $cim -ZoneName $config.DomainName -WhatIf
+
+        Simulation : montre les enregistrements qui seraient créés ou corrigés.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([pscustomobject])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [CimSession]$CimSession,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ZoneName
+    )
+
+    # 1. Lire le CSV et vérifier les colonnes
+    try {
+        $serveurs = @(Import-Csv -Path $CsvPath -Encoding UTF8 -ErrorAction Stop)
+    }
+    catch {
+        throw "Impossible de lire '$CsvPath' : $($_.Exception.Message)"
+    }
+    if ($serveurs.Count -eq 0) {
+        throw "Le fichier '$CsvPath' ne contient aucun serveur."
+    }
+    foreach ($colonne in 'Nom', 'IP') {
+        # Cas d'erreur : colonne renommée ou oubliée, ou CSV enregistré par Excel avec des ";"
+        if ($serveurs[0].PSObject.Properties.Name -notcontains $colonne) {
+            throw "Colonne '$colonne' absente de '$CsvPath' (attendu : Nom,IP)."
+        }
+    }
+
+    # Paramètres communs à toutes les commandes DNS
+    $dns = @{ ZoneName = $ZoneName; CimSession = $CimSession; ErrorAction = 'Stop' }
+
+    # 2. La zone existe ?
+    try {
+        Get-DnsServerZone -Name $ZoneName -CimSession $CimSession -ErrorAction Stop | Out-Null
+    }
+    catch {
+        # Cas d'erreur : DomainName faux dans config.json, ou rôle DNS absent / arrêté sur DC01
+        throw "Zone DNS '$ZoneName' inaccessible : $($_.Exception.Message)"
+    }
+
+    # 3. Un serveur après l'autre
+    foreach ($serveur in $serveurs) {
+        $nom = ([string]$serveur.Nom).Trim()
+        $ip  = ([string]$serveur.IP).Trim()
+
+        # Cas d'erreur : nom vide ou avec des caractères interdits (ex : "srv agence app" avec des espaces)
+        if ($nom -notmatch '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$') {
+            Write-AgenceLog "Nom de serveur invalide dans le CSV : '$nom', ligne ignorée." -Level AVERTISSEMENT
+            continue
+        }
+        # Cas d'erreur : IP vide ou mal tapée (ex : "192.168.100" ou "192.168.100.300")
+        $ipValide = $null
+        if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not [System.Net.IPAddress]::TryParse($ip, [ref]$ipValide)) {
+            Write-AgenceLog "IP invalide pour '$nom' dans le CSV : '$ip', ligne ignorée." -Level AVERTISSEMENT
+            continue
+        }
+
+        try {
+            # On lit les A de la zone puis on filtre : demander directement un nom absent ferait une erreur
+            $existants = @(Get-DnsServerResourceRecord -RRType A @dns | Where-Object { $_.HostName -eq $nom })
+            $anciennesIP = @($existants | ForEach-Object { $_.RecordData.IPv4Address.IPAddressToString })
+
+            if ($anciennesIP -contains $ip) {
+                # Le lien est déjà fait : on skip
+                Write-AgenceLog "DNS '$nom' -> $ip déjà présent, on passe."
+                $statut = 'Déjà présent'
+            }
+            elseif ($anciennesIP.Count -eq 0) {
+                if ($PSCmdlet.ShouldProcess("$nom.$ZoneName -> $ip", "Créer l'enregistrement A")) {
+                    Add-DnsServerResourceRecordA -Name $nom -IPv4Address $ip @dns
+                    Write-AgenceLog "DNS '$nom' -> $ip créé." -Level OK
+                    $statut = 'Créé'
+                }
+                else {
+                    $statut = 'Simulé'
+                }
+            }
+            else {
+                # Cas d'erreur : le nom existe avec une autre IP (serveur déplacé, ou faute dans le CSV)
+                $ancien = $anciennesIP -join ', '
+                Write-AgenceLog "DNS '$nom' pointe vers $ancien, mais le CSV dit $ip." -Level AVERTISSEMENT
+
+                if (-not $PSCmdlet.ShouldProcess("$nom.$ZoneName : $ancien -> $ip", "Corriger l'enregistrement A")) {
+                    $statut = 'Simulé'
+                }
+                elseif ((Read-Host "Corriger '$nom' : remplacer $ancien par $ip ? (O/N)") -match '^(o|oui)$') {
+                    # On ajoute la bonne IP avant d'enlever l'ancienne : le nom répond toujours entre les deux
+                    Add-DnsServerResourceRecordA -Name $nom -IPv4Address $ip @dns
+                    foreach ($ancienneIP in $anciennesIP) {
+                        Remove-DnsServerResourceRecord -Name $nom -RRType A -RecordData $ancienneIP -Force @dns
+                    }
+                    Write-AgenceLog "DNS '$nom' corrigé : $ancien -> $ip." -Level OK
+                    $statut = 'Corrigé'
+                }
+                else {
+                    Write-AgenceLog "DNS '$nom' laissé sur $ancien." -Level AVERTISSEMENT
+                    $statut = 'IP différente'
+                }
+            }
+        }
+        catch {
+            # Cas d'erreur : CimSession coupée, ou compte sans droit d'écrire dans la zone
+            Write-AgenceLog "DNS '$nom' : $($_.Exception.Message)" -Level ERREUR
+            $statut = 'Erreur'
+        }
+
+        [pscustomobject]@{
+            Nom    = $nom
+            IP     = $ip
+            Statut = $statut
+        }
+    }
+}
+
 #endregion
 
 #region Mission 3 - Supervision et audit
@@ -687,4 +832,4 @@ function New-AgenceUsers {
 
 # Fonctions visibles depuis Main.ps1 (liste complétée au fur et à mesure)
 Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential,
-                              Connect-AgenceInfrastructure, New-AgenceUsers
+                              Connect-AgenceInfrastructure, New-AgenceUsers, Add-AgenceDnsRecords
