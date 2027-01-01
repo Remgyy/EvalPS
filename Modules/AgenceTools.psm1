@@ -269,7 +269,7 @@ function Get-AgenceCredential {
 
         [Parameter()]
         [ValidateNotNullOrEmpty()]
-        [string]$UserName = 'LAB\Administrateur'
+        [string]$UserName = 'LAB\Administrator'
     )
 
     # 1. Le fichier existe : on le relit
