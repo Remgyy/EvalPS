@@ -101,6 +101,80 @@ function Write-AgenceLog {
 
 #endregion
 
+#region Outils communs
+
+function Test-AgenceIPv4 {
+    <#
+    .SYNOPSIS
+        Dit si un texte est une vraie adresse IPv4 (vrai ou faux).
+    .DESCRIPTION
+        On impose 4 nombres séparés par des points, puis on vérifie que l'adresse existe.
+        TryParse tout seul ne suffit pas : il accepte "192.168.100" et le complète en silence.
+    .PARAMETER Adresse
+        Texte à vérifier.
+    .EXAMPLE
+        Test-AgenceIPv4 -Adresse '192.168.100.300'   # -> False
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Adresse
+    )
+
+    $ip = $null
+    return ($Adresse -match '^\d{1,3}(\.\d{1,3}){3}$' -and [System.Net.IPAddress]::TryParse($Adresse, [ref]$ip))
+}
+
+function Import-AgenceCsv {
+    <#
+    .SYNOPSIS
+        Lit un CSV et vérifie qu'il contient bien les colonnes attendues.
+    .DESCRIPTION
+        Les missions 2 et 3 lisent toutes un CSV : la vérification est écrite une seule fois ici.
+        Au moindre problème : throw avec un message clair.
+    .PARAMETER Path
+        Chemin du fichier CSV.
+    .PARAMETER Colonnes
+        Colonnes qui doivent être présentes.
+    .EXAMPLE
+        $serveurs = @(Import-AgenceCsv -Path $config.CsvServeurs -Colonnes 'Nom', 'IP')
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string[]]$Colonnes
+    )
+
+    try {
+        $lignes = @(Import-Csv -Path $Path -Encoding UTF8 -ErrorAction Stop)
+    }
+    catch {
+        # Cas d'erreur : fichier absent ou droits insuffisants
+        throw "Impossible de lire '$Path' : $($_.Exception.Message)"
+    }
+    # Cas d'erreur : fichier vide, ou seulement la ligne d'en-têtes
+    if ($lignes.Count -eq 0) {
+        throw "Le fichier '$Path' ne contient aucune ligne."
+    }
+    foreach ($colonne in $Colonnes) {
+        # Cas d'erreur : colonne renommée ou oubliée, ou CSV enregistré par Excel avec des ";"
+        if ($lignes[0].PSObject.Properties.Name -notcontains $colonne) {
+            throw "Colonne '$colonne' absente de '$Path' (attendu : $($Colonnes -join ','))."
+        }
+    }
+    return $lignes
+}
+
+#endregion
+
 #region Mission 1 - Validation de l'environnement et connexion
 
 function Import-AgenceConfig {
@@ -172,10 +246,7 @@ function Import-AgenceConfig {
 
     # On vérifie aussi que les valeurs ont du sens (une IP qui n'en est pas une = plantage plus loin)
     # Cas d'erreur : faute de frappe dans l'IP (ex : "192.168.100" ou "192.168.100.300")
-    # (le -match impose 4 nombres séparés par des points : TryParse seul accepterait "192.168.100")
-    $ip = $null
-    if ([string]$json.DomainControllerIP -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
-        -not [System.Net.IPAddress]::TryParse([string]$json.DomainControllerIP, [ref]$ip)) {
+    if (-not (Test-AgenceIPv4 -Adresse ([string]$json.DomainControllerIP))) {
         throw "DomainControllerIP n'est pas une adresse IP valide : '$($json.DomainControllerIP)'."
     }
     # Cas d'erreur : seuil pas numérique (ex : "15Go"), à 0 ou négatif
@@ -553,21 +624,7 @@ function New-AgenceUsers {
     )
 
     # 1. Lire le CSV et vérifier les colonnes
-    try {
-        $employes = @(Import-Csv -Path $CsvPath -Encoding UTF8 -ErrorAction Stop)
-    }
-    catch {
-        throw "Impossible de lire '$CsvPath' : $($_.Exception.Message)"
-    }
-    if ($employes.Count -eq 0) {
-        throw "Le fichier '$CsvPath' ne contient aucun employé."
-    }
-    foreach ($colonne in 'Prenom', 'Nom', 'Departement', 'Titre') {
-        # Cas d'erreur : colonne renommée ou oubliée, ou CSV enregistré par Excel avec des ";"
-        if ($employes[0].PSObject.Properties.Name -notcontains $colonne) {
-            throw "Colonne '$colonne' absente de '$CsvPath' (attendu : Prenom,Nom,Departement,Titre)."
-        }
-    }
+    $employes = @(Import-AgenceCsv -Path $CsvPath -Colonnes 'Prenom', 'Nom', 'Departement', 'Titre')
 
     # Paramètres communs à toutes les commandes AD, pour ne pas les répéter à chaque ligne
     $ad = @{ Server = $Server; Credential = $Credential; ErrorAction = 'Stop' }
@@ -721,21 +778,7 @@ function Add-AgenceDnsRecords {
     )
 
     # 1. Lire le CSV et vérifier les colonnes
-    try {
-        $serveurs = @(Import-Csv -Path $CsvPath -Encoding UTF8 -ErrorAction Stop)
-    }
-    catch {
-        throw "Impossible de lire '$CsvPath' : $($_.Exception.Message)"
-    }
-    if ($serveurs.Count -eq 0) {
-        throw "Le fichier '$CsvPath' ne contient aucun serveur."
-    }
-    foreach ($colonne in 'Nom', 'IP') {
-        # Cas d'erreur : colonne renommée ou oubliée, ou CSV enregistré par Excel avec des ";"
-        if ($serveurs[0].PSObject.Properties.Name -notcontains $colonne) {
-            throw "Colonne '$colonne' absente de '$CsvPath' (attendu : Nom,IP)."
-        }
-    }
+    $serveurs = @(Import-AgenceCsv -Path $CsvPath -Colonnes 'Nom', 'IP')
 
     # Paramètres communs à toutes les commandes DNS
     $dns = @{ ZoneName = $ZoneName; CimSession = $CimSession; ErrorAction = 'Stop' }
@@ -760,8 +803,7 @@ function Add-AgenceDnsRecords {
             continue
         }
         # Cas d'erreur : IP vide ou mal tapée (ex : "192.168.100" ou "192.168.100.300")
-        $ipValide = $null
-        if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not [System.Net.IPAddress]::TryParse($ip, [ref]$ipValide)) {
+        if (-not (Test-AgenceIPv4 -Adresse $ip)) {
             Write-AgenceLog "IP invalide pour '$nom' dans le CSV : '$ip', ligne ignorée." -Level AVERTISSEMENT
             continue
         }
