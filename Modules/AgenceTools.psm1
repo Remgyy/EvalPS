@@ -510,8 +510,9 @@ function New-AgenceUsers {
         Une erreur sur un employé n'arrête pas les autres.
         Avec -WhatIf, on affiche ce qui serait créé sans rien créer.
 
-        Les mots de passe temporaires sont renvoyés dans le résultat pour que l'admin
-        les transmette, mais ne sont jamais écrits dans le log ni dans un fichier.
+        Les mots de passe temporaires s'affichent une seule fois, à la création, pour que
+        l'admin les transmette. Ils ne vont ni dans le log, ni dans un fichier, ni dans Git.
+        S'il en rate un, il faut le réinitialiser dans l'AD.
     .PARAMETER CsvPath
         Chemin de employes.csv (config.json : CsvEmployes).
     .PARAMETER Server
