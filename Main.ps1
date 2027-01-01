@@ -46,6 +46,11 @@ param (
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# On garde la simulation pour les comptes et le DNS, et on la coupe pour le reste :
+# sinon le log, le rapport et la fermeture de la CimSession seraient simulés aussi
+$simulation = [bool]$WhatIfPreference
+$WhatIfPreference = $false
+
 if (-not $ConfigPath) { $ConfigPath = Join-Path -Path $PSScriptRoot -ChildPath 'config.json' }
 
 # ---------- Mission 1 : si un prérequis manque, on s'arrête avant d'avoir touché à quoi que ce soit ----------
@@ -72,7 +77,6 @@ catch {
 
 # ---------- Missions 2 et 3 : une étape qui plante n'empêche pas les suivantes, on note juste ce qui a raté ----------
 $echecs = @()
-$simulation = [bool]$WhatIfPreference
 
 # Statuts normaux renvoyés par les fonctions : tout le reste est un échec à signaler dans le bilan
 $statutsOK = 'Créé', 'Corrigé', 'Déjà présent', 'Simulé'
