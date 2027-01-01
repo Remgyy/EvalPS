@@ -868,10 +868,276 @@ function Add-AgenceDnsRecords {
 #endregion
 
 #region Mission 3 - Supervision et audit
-# TODO : Invoke-AgenceAudit    -> DNS, ping, ports 5985/3389, disque C:, services DNS/NTDS
-# TODO : export du rapport Audit_Agence_AAAAMMJJ_HHmm (.csv / .html) dans Reports\
+
+function Get-AgenceSystemInfo {
+    <#
+    .SYNOPSIS
+        Récupère à distance l'espace libre de C: et l'état des services DNS et NTDS.
+    .DESCRIPTION
+        Ouvre une CimSession (WinRM) vers le serveur, pose les questions, puis referme
+        toujours la session dans le Finally, même si une question échoue.
+        Un service absent n'est pas une erreur : seul un contrôleur de domaine a NTDS.
+    .PARAMETER ComputerName
+        Adresse IP du serveur à interroger.
+    .PARAMETER Credential
+        Identifiants admin renvoyés par Get-AgenceCredential.
+    .EXAMPLE
+        Get-AgenceSystemInfo -ComputerName '192.168.100.10' -Credential $cred
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ComputerName,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential
+    )
+
+    $session = $null
+    try {
+        $session = New-CimSession -ComputerName $ComputerName -Credential $Credential -OperationTimeoutSec 30 -ErrorAction Stop
+
+        $disque = Get-CimInstance -CimSession $session -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop
+        if (-not $disque) {
+            throw 'disque C: introuvable.'
+        }
+
+        # On note l'état de chaque service, "Absent" s'il n'est pas installé
+        $etats = @{ DNS = 'Absent'; NTDS = 'Absent' }
+        Get-CimInstance -CimSession $session -ClassName Win32_Service -Filter "Name='DNS' OR Name='NTDS'" -ErrorAction Stop |
+            ForEach-Object { $etats[$_.Name] = if ($_.State -eq 'Running') { 'Démarré' } else { 'Arrêté' } }
+
+        return [pscustomobject]@{
+            EspaceLibreGo = [Math]::Round($disque.FreeSpace / 1GB, 2)
+            ServiceDNS    = $etats['DNS']
+            ServiceNTDS   = $etats['NTDS']
+        }
+    }
+    catch {
+        # Cas d'erreur : IP absente des TrustedHosts du poste, identifiants refusés, ou WinRM qui coupe
+        throw "Audit système impossible : $($_.Exception.Message)"
+    }
+    finally {
+        if ($session) { Remove-CimSession -CimSession $session }
+    }
+}
+
+function Export-AgenceReport {
+    <#
+    .SYNOPSIS
+        Écrit le rapport d'audit dans un CSV horodaté.
+    .DESCRIPTION
+        Crée Audit_Agence_AAAAMMJJ_HHmm.csv : une ligne par serveur, une colonne par test.
+        Séparateur ";" : Excel en français ouvre alors le fichier directement en colonnes.
+        Reports\ est ignoré par Git : c'est généré, pas du code.
+    .PARAMETER Resultats
+        Les lignes du rapport.
+    .PARAMETER ReportDirectory
+        Dossier des rapports (config.json : ReportDirectory).
+    .EXAMPLE
+        Export-AgenceReport -Resultats $resultats -ReportDirectory $config.ReportDirectory
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [pscustomobject[]]$Resultats,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Container })]
+        [string]$ReportDirectory
+    )
+
+    $nomFichier = 'Audit_Agence_{0}.csv' -f (Get-Date -Format 'yyyyMMdd_HHmm')
+    $chemin     = Join-Path -Path $ReportDirectory -ChildPath $nomFichier
+    try {
+        $Resultats | Export-Csv -Path $chemin -Delimiter ';' -Encoding UTF8 -NoTypeInformation -ErrorAction Stop
+    }
+    catch {
+        # Cas d'erreur : rapport de la même minute encore ouvert dans Excel, ou pas le droit d'écrire
+        throw "Impossible d'écrire le rapport '$chemin' : $($_.Exception.Message)"
+    }
+    return $chemin
+}
+
+function Invoke-AgenceAudit {
+    <#
+    .SYNOPSIS
+        Vérifie l'état de chaque serveur de l'agence et écrit un rapport CSV.
+    .DESCRIPTION
+        Pour chaque ligne de serveurs.csv :
+          1. Réseau : le nom est-il connu de DC01 (DNS) ? Répond-il au ping ?
+             Les ports 5985 (WinRM) et 3389 (RDP) sont-ils ouverts ?
+          2. Système, seulement si WinRM est ouvert : espace libre sur C: et services DNS et NTDS.
+
+        Si un serveur ne répond pas, on prévient et on avance : il est noté INJOIGNABLE dans
+        le rapport et l'audit continue. C'est normal pour srv-agence-app et srv-agence-data
+        tant que les machines n'existent pas, seuls leurs noms DNS sont prêts.
+
+        Colonne Statut :
+          - OK          : rien à signaler ;
+          - ALERTE      : il répond, mais il y a un souci (expliqué dans la colonne Detail) ;
+          - INJOIGNABLE : ni ping, ni port ouvert.
+
+        L'audit ne modifie rien sur les serveurs.
+    .PARAMETER CsvPath
+        Chemin de serveurs.csv (config.json : CsvServeurs).
+    .PARAMETER Server
+        Adresse IP de DC01, à qui on pose les questions DNS (config.json : DomainControllerIP).
+    .PARAMETER DomainName
+        Nom du domaine, pour former le nom complet (config.json : DomainName).
+    .PARAMETER Credential
+        Identifiants admin renvoyés par Get-AgenceCredential.
+    .PARAMETER DiskWarningThresholdGB
+        En dessous de ce nombre de Go libres sur C:, le disque passe en ALERTE (config.json).
+    .PARAMETER ReportDirectory
+        Dossier où écrire le rapport (config.json : ReportDirectory).
+    .EXAMPLE
+        Invoke-AgenceAudit -CsvPath $config.CsvServeurs -Server $config.DomainControllerIP -DomainName $config.DomainName `
+                           -Credential $cred -DiskWarningThresholdGB $config.DiskWarningThresholdGB `
+                           -ReportDirectory $config.ReportDirectory
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(1, 100000)]
+        [int]$DiskWarningThresholdGB,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Container })]
+        [string]$ReportDirectory
+    )
+
+    $serveurs  = @(Import-AgenceCsv -Path $CsvPath -Colonnes 'Nom', 'IP')
+    $dateAudit = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+
+    $resultats = foreach ($serveur in $serveurs) {
+        $nom = ([string]$serveur.Nom).Trim()
+        $ip  = ([string]$serveur.IP).Trim()
+
+        # Cas d'erreur : nom vide ou IP mal tapée dans le CSV
+        if (-not $nom -or -not (Test-AgenceIPv4 -Adresse $ip)) {
+            Write-AgenceLog "Ligne invalide dans le CSV ('$nom', '$ip'), ignorée." -Level AVERTISSEMENT
+            continue
+        }
+
+        Write-AgenceLog "Audit de '$nom' ($ip), ça peut prendre une minute s'il ne répond pas..."
+        $problemes = @()
+
+        # 1. DNS : on interroge DC01 directement, pas le DNS de la box
+        try {
+            $reponse = Resolve-DnsName -Name "$nom.$DomainName" -Type A -Server $Server -DnsOnly -ErrorAction Stop
+            $ipDns   = @($reponse | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
+            if ($ipDns -contains $ip) {
+                $dns = 'OK'
+            }
+            else {
+                # Cas d'erreur : le DNS et le CSV ne donnent pas la même IP
+                $dns = 'IP différente'
+                $problemes += "le DNS répond $($ipDns -join ', ')"
+            }
+        }
+        catch {
+            # Cas d'erreur : nom inconnu (mission 2 pas encore lancée) ou service DNS arrêté
+            $dns = 'Échec'
+            $problemes += "DNS : $($_.Exception.Message)"
+        }
+
+        # 2. Ping et ports : on teste l'IP, le poste hors domaine ne sait pas résoudre les noms du lab
+        $ping  = Test-Connection -ComputerName $ip -Count 2 -Quiet
+        $winrm = Test-NetConnection -ComputerName $ip -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
+        $rdp   = Test-NetConnection -ComputerName $ip -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
+        $joignable = $ping -or $winrm -or $rdp
+
+        # 3. Système, seulement si WinRM est ouvert
+        $systeme      = $null
+        $statutDisque = 'Non testé'
+        if ($winrm) {
+            try {
+                $systeme = Get-AgenceSystemInfo -ComputerName $ip -Credential $Credential
+                if ($systeme.EspaceLibreGo -lt $DiskWarningThresholdGB) {
+                    $statutDisque = 'ALERTE'
+                    $problemes += "C: n'a plus que $($systeme.EspaceLibreGo) Go libres (seuil : $DiskWarningThresholdGB Go)"
+                }
+                else {
+                    $statutDisque = 'OK'
+                }
+                if ($systeme.ServiceDNS -eq 'Arrêté')  { $problemes += 'service DNS arrêté' }
+                if ($systeme.ServiceNTDS -eq 'Arrêté') { $problemes += 'service NTDS arrêté' }
+            }
+            catch {
+                $problemes += $_.Exception.Message
+            }
+        }
+        elseif ($joignable) {
+            $problemes += 'WinRM fermé, audit système impossible'
+        }
+
+        # 4. Bilan du serveur : on prévient, et on avance
+        if (-not $joignable) {
+            $statut = 'INJOIGNABLE'
+            $problemes += 'ne répond ni au ping ni sur les ports 5985 et 3389'
+            Write-AgenceLog "'$nom' ne répond pas, on continue." -Level AVERTISSEMENT
+        }
+        elseif ($problemes.Count -gt 0) {
+            $statut = 'ALERTE'
+            Write-AgenceLog "'$nom' : $($problemes -join ' ; ')" -Level AVERTISSEMENT
+        }
+        else {
+            $statut = 'OK'
+            Write-AgenceLog "'$nom' : tout est bon." -Level OK
+        }
+
+        [pscustomobject]@{
+            Date          = $dateAudit
+            Serveur       = $nom
+            IP            = $ip
+            Statut        = $statut
+            DNS           = $dns
+            Ping          = if ($ping)  { 'OK' } else { 'Échec' }
+            WinRM_5985    = if ($winrm) { 'Ouvert' } else { 'Fermé' }
+            RDP_3389      = if ($rdp)   { 'Ouvert' } else { 'Fermé' }
+            EspaceLibreGo = if ($systeme) { $systeme.EspaceLibreGo } else { '' }
+            StatutDisque  = $statutDisque
+            ServiceDNS    = if ($systeme) { $systeme.ServiceDNS }  else { 'Non testé' }
+            ServiceNTDS   = if ($systeme) { $systeme.ServiceNTDS } else { 'Non testé' }
+            Detail        = $problemes -join ' ; '
+        }
+    }
+
+    # Cas d'erreur : toutes les lignes du CSV étaient invalides, donc rien à mettre dans le rapport
+    if (-not $resultats) {
+        throw "Aucun serveur valide dans '$CsvPath' : pas de rapport."
+    }
+
+    $rapport = Export-AgenceReport -Resultats $resultats -ReportDirectory $ReportDirectory
+    Write-AgenceLog "Rapport d'audit écrit : $rapport" -Level OK
+
+    return $resultats
+}
+
 #endregion
 
 # Fonctions visibles depuis Main.ps1 (liste complétée au fur et à mesure)
 Export-ModuleMember -Function Initialize-AgenceLog, Write-AgenceLog, Import-AgenceConfig, Get-AgenceCredential,
-                              Connect-AgenceInfrastructure, New-AgenceUsers, Add-AgenceDnsRecords
+                              Connect-AgenceInfrastructure, New-AgenceUsers, Add-AgenceDnsRecords,
+                              Invoke-AgenceAudit
