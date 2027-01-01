@@ -80,7 +80,7 @@ Les adresses IP du sujet (`172.18.96.x`) ont été adaptées au réseau du lab (
 
 ### 1. Prérequis
 
-Si quelque chose manque, le script affiche une erreur claire et s'arrête **avant d'avoir modifié quoi que ce soit**. Si DC01 ne répond pas, il demande s'il est allumé.
+Si quelque chose manque, le script affiche une erreur claire et s'arrête **avant d'avoir modifié quoi que ce soit**. Si DC01 ne répond pas, il demande s'il est allumé. Ce message met environ 50 secondes à arriver : le script attend la réponse du serveur, il n'est pas bloqué.
 
 ### 2. Comptes et DNS
 
